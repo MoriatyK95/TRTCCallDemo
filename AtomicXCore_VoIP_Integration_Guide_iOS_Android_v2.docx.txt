@@ -1,0 +1,916 @@
+AtomicXCore SDK
+VoIP Integration Guide — iOS & Android Native SDK
+Source: trtc.io/document/78020 (iOS)  ·  trtc.io/document/78050, 78045 (Android)  |  March 2026 (Revised with verified corrections)
+
+What this guide covers
+* Complete iOS (Swift) and Android (Kotlin) integration of AtomicXCore SDK for VoIP calling
+* Step-by-step: console setup → SDK install → login → outgoing call → incoming call → in-call controls → push notifications → AI features
+* All code samples are directly sourced from the official AtomicXCore API documentation
+* Stores covered: LoginStore · CallStore · DeviceStore · CallCoreView
+* IMPORTANT: This guide includes verified corrections to import paths, callback signatures, and initialization ordering discovered through real-device testing
+
+
+1.  AtomicXCore Core Concepts
+AtomicXCore uses a reactive, store-based architecture. Before integrating, understand these four primitives:
+
+Concept		Description
+Store		The logic and state manager for a business module. Access via .shared singleton. Example: CallStore.shared, DeviceStore.shared.
+State		A snapshot of the current data in a Store, published as a Combine publisher (iOS) or StateFlow (Android). Never modify State directly — it is read-only.
+Action		The only way to update State. When a user taps a button, call the corresponding Action method on the Store. Example: CallStore.shared.calls(), DeviceStore.shared.closeLocalMicrophone().
+Event		One-time notifications for things that just happened (e.g., call received, call ended). Subscribe via callEventPublisher (iOS Combine) or callEventFlow (Android Flow).
+
+Key difference from Sinch
+* Sinch uses delegate callbacks: implement SinchCallDelegate, listen for onCallEstablished, onCallEnded.
+* AtomicXCore uses reactive state: subscribe to callEventPublisher / callEventFlow once. Your UI automatically reflects every state change without delegate wiring.
+
+
+2.  Pre-requisites & Console Setup
+Complete once before writing any client code.
+
+Action		Detail
+Step 1		Log in to console.trtc.io → Create Application under the Call product.
+Step 2		Note your SDKAppID (Int) and SDKSecretKey (String) from Application Info.
+Step 3		Activate the Call service. Select Singapore data region (adminapisgp.im.qcloud.com) for SEA.
+Step 4		Navigate to Push > Access Settings — you will upload push certificates later in Section 6.
+
+Platform	Requirements
+iOS		iOS 13.0+, Xcode 13.0+, CocoaPods installed
+Android		Android 5.0+ (API 21+), Gradle 7.0+, Kotlin 1.8+
+Backend		Go or Node.js for UserSig generation — tencentyun/tlssig-api-v2-golang@v1.4.0
+
+
+3.  SDK Installation
+
+3.1  iOS — Podfile
+Podfile
+target 'YourApp' do
+  use_frameworks!
+  use_modular_headers!
+
+  pod 'AtomicXCore'           # AtomicXCore Call SDK (CallStore / DeviceStore)
+  pod 'TUIVoIPExtension/CallKit'   # VoIP push + Apple CallKit (non-China SEA)
+
+end
+
+Terminal
+pod install
+
+3.2  iOS — Info.plist Permissions
+Info.plist
+<key>NSMicrophoneUsageDescription</key>
+<string>This app needs microphone access for voice calls.</string>
+<key>NSCameraUsageDescription</key>
+<string>This app needs camera access for video calls.</string>
+
+3.3  Android — build.gradle
+
+IMPORTANT: You must add the Tencent Maven repository to your project. In settings.gradle.kts:
+
+settings.gradle.kts
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+        maven { url = uri("https://mirrors.tencent.com/nexus/repository/maven-public/") }
+    }
+}
+
+app/build.gradle.kts
+dependencies {
+    implementation("io.trtc.uikit:atomicx-core:latest.release")
+    implementation("com.tencent.imsdk:imsdk-plus:8.9.+")
+    // Only needed if you want push notifications:
+    // implementation("com.tencent.timpush:timpush:latest.release")
+    // implementation("com.tencent.timpush:fcm:latest.release")
+}
+
+proguard-rules.pro
+-keep class com.tencent.** { *; }
+-keep class tencent.** { *; }
+-dontwarn com.tencent.**
+
+3.4  Android — AndroidManifest.xml
+AndroidManifest.xml
+<uses-permission android:name="android.permission.INTERNET" />
+<uses-permission android:name="android.permission.RECORD_AUDIO" />
+<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+<uses-permission android:name="android.permission.BLUETOOTH" />
+
+<application
+    android:allowBackup="false"
+    tools:replace="android:allowBackup">
+  ...
+</application>
+
+3.5  Android — Verified Import Paths
+
+IMPORTANT: The import paths below have been verified against the actual SDK artifacts (atomicx-core v4.0.4.65). Some paths differ from older documentation.
+
+Class                   Correct Import Path
+LoginStore              io.trtc.tuikit.atomicxcore.api.login.LoginStore      (NOTE: "login" sub-package)
+CompletionHandler       io.trtc.tuikit.atomicxcore.api.CompletionHandler
+CallStore               io.trtc.tuikit.atomicxcore.api.call.CallStore
+CallListener            io.trtc.tuikit.atomicxcore.api.call.CallListener
+CallMediaType           io.trtc.tuikit.atomicxcore.api.call.CallMediaType    (enum: Audio, Video)
+CallEndReason           io.trtc.tuikit.atomicxcore.api.call.CallEndReason    (enum: Hangup, Reject, NoResponse, Canceled, etc.)
+CallParams              io.trtc.tuikit.atomicxcore.api.call.CallParams
+DeviceStore             io.trtc.tuikit.atomicxcore.api.device.DeviceStore
+AudioRoute              io.trtc.tuikit.atomicxcore.api.device.AudioRoute     (enum: SPEAKERPHONE, EARPIECE)
+TUICallEngine           com.tencent.cloud.tuikit.engine.call.TUICallEngine
+TUICommonDefine         com.tencent.cloud.tuikit.engine.common.TUICommonDefine
+
+3.6  Android — Verified API Signatures
+
+IMPORTANT: All callback-accepting methods use the CompletionHandler interface, NOT lambdas.
+The guide previously showed `accept { code, msg -> }` — this is WRONG. The correct pattern:
+
+// CompletionHandler interface (two methods — NOT a SAM, cannot use lambda syntax)
+interface CompletionHandler {
+    fun onSuccess()
+    fun onFailure(code: Int, desc: String)
+}
+
+// TUICommonDefine.Callback (used by TUICallEngine.init)
+interface TUICommonDefine.Callback {
+    fun onSuccess()
+    fun onError(code: Int, message: String?)
+}
+
+CallStore method signatures:
+  calls(List<String>, CallMediaType, CallParams?, CompletionHandler)
+  accept(CompletionHandler)
+  reject(CompletionHandler)
+  hangup(CompletionHandler)
+  join(String, CompletionHandler)
+  invite(List<String>, CallParams?, CompletionHandler)
+  addListener(CallListener)
+  removeListener(CallListener)
+
+LoginStore method signatures:
+  login(Context, Int, String, String, CompletionHandler)    — (context, sdkAppId, userId, userSig, handler)
+  logout(CompletionHandler)
+
+DeviceStore method signatures:
+  shared()                          — NOTE: method call with (), not property access
+  openLocalMicrophone(CompletionHandler?)
+  closeLocalMicrophone()
+  setAudioRoute(AudioRoute)
+  setCaptureVolume(Int)
+  setOutputVolume(Int)
+  reset()
+
+
+4.  Backend — UserSig Generation
+AtomicXCore authenticates users with a UserSig — a server-generated HMAC-SHA256 signature. Your app fetches it from your backend at login time.
+
+Go — UserSig generation (tencentyun/tlssig-api-v2-golang)
+import "github.com/tencentyun/tls-sig-api-v2-golang/tencentyun"
+
+// GenerateUserSig creates a UserSig for AtomicXCore authentication.
+//
+// UserSig is an HMAC-SHA256 signature used by Tencent Cloud to verify user identity.
+// It must be generated server-side to prevent sdkSecretKey from leaking to the client.
+//
+// Parameters:
+//   - sdkAppID:     Your application ID from the Tencent RTC Console (e.g. 1400000001)
+//   - sdkSecretKey: Your secret key from the Tencent RTC Console (never expose to client)
+//   - userID:       The unique user identifier in your system
+//
+// Returns:
+//   - userSig: A time-limited authentication token for the specified user
+//   - error:   Non-nil if generation fails
+//
+// Expiry: 604800 seconds (7 days). After expiry, the client must request a new UserSig.
+//
+// For local testing only (DO NOT use in production):
+//   Generate UserSig on the client using HMAC-SHA256. Algorithm:
+//     1. HMAC-SHA256 sign: "TLS.identifier:{userId}\nTLS.sdkappid:{sdkAppId}\nTLS.time:{timestamp}\nTLS.expire:{expiry}\n"
+//     2. Base64-encode the signature
+//     3. Build JSON: {"TLS.ver":"2.0","TLS.identifier":userId,"TLS.sdkappid":sdkAppId,"TLS.expire":expiry,"TLS.time":timestamp,"TLS.sig":base64sig}
+//     4. Zlib-compress the JSON bytes
+//     5. Base64-encode the compressed bytes, then replace: + → *  / → -  = → _
+//
+// Production reference: https://cloud.tencent.com/document/product/647/17275
+
+func GenerateUserSig(sdkAppID int, sdkSecretKey, userID string) (string, error) {
+    return tencentyun.GenUserSig(sdkAppID, sdkSecretKey, userID, 604800)
+}
+
+
+5.  Login — LoginStore + TUICallEngine.init()
+
+Login must succeed before any Call or Device Store operation. Call it once at app start, after your own user authentication completes.
+
+CRITICAL ORDERING REQUIREMENT:
+After LoginStore.login() succeeds, you MUST call TUICallEngine.init() and wait for its
+callback to complete BEFORE registering any CallListener or navigating to the home screen.
+If you register the CallListener before TUICallEngine.init() completes, incoming calls
+will silently fail — onCallReceived will never fire on the callee device.
+
+Correct sequence:
+  1. LoginStore.login()         → wait for onSuccess
+  2. TUICallEngine.init()       → wait for onSuccess callback
+  3. Register CallListener      → CallStore.shared.addListener(listener)
+  4. Navigate to home screen
+  5. Request microphone permission (so it's granted before any call arrives)
+
+iOS (Swift)
+AppDelegate.swift or auth completion handler
+import AtomicXCore
+import Combine
+
+func loginToAtomicXCore(userID: String) {
+    // 1. Fetch UserSig from your backend
+    fetchUserSig(userID: userID) { userSig in
+        // 2. Login
+        LoginStore.shared.login(
+            sdkAppID: YOUR_SDK_APP_ID,   // Int32
+            userID:   userID,
+            userSig:  userSig
+        ) { result in
+            switch result {
+            case .success:
+               // 3. Initialize TUICallEngine — MUST complete before registering listeners
+               TUICallEngine.createInstance().`init`(
+                   Int32(sdkAppID),
+                   userId: userID,
+                   userSig: userSig
+               ) {
+                   // 4. NOW register call event listener and navigate to home
+                   self.setupCallEventSubscription()
+                   self.navigateToHome()
+                   // 5. Request microphone permission early
+                   AVAudioSession.sharedInstance().requestRecordPermission { _ in }
+               } fail: { code, message in
+                   print("TUICallEngine init failed: \(code) \(message ?? "")")
+               }
+
+            case .failure(let err):
+                print("Login failed: \(err)")
+            }
+        }
+    }
+}
+
+Android (Kotlin)
+
+import io.trtc.tuikit.atomicxcore.api.CompletionHandler
+import io.trtc.tuikit.atomicxcore.api.login.LoginStore
+import com.tencent.cloud.tuikit.engine.call.TUICallEngine
+import com.tencent.cloud.tuikit.engine.common.TUICommonDefine
+
+fun doLogin(context: Context, userId: String, userSig: String) {
+    // 1. Login
+    LoginStore.shared.login(
+        context,
+        SDK_APP_ID,
+        userId,
+        userSig,
+        object : CompletionHandler {
+            override fun onSuccess() {
+                // 2. Initialize TUICallEngine — MUST complete before registering listeners
+                TUICallEngine.createInstance(context).init(
+                    SDK_APP_ID, userId, userSig,
+                    object : TUICommonDefine.Callback {
+                        override fun onSuccess() {
+                            // 3. NOW register call listener and navigate to home
+                            setupCallListener()
+                            navigateToHome()
+                            // 4. Request RECORD_AUDIO permission early
+                            requestMicPermission()
+                        }
+                        override fun onError(code: Int, message: String?) {
+                            Log.e("Login", "TUICallEngine init failed: $code — $message")
+                        }
+                    }
+                )
+            }
+
+            override fun onFailure(code: Int, desc: String) {
+                Log.e("Login", "login failed, code: $code, error: $desc")
+            }
+        }
+    )
+}
+
+
+6.  Outgoing Call — CallStore.calls()
+Pass CallParams to control timeout and send caller identity to the callee via userData.
+
+IMPORTANT: Pass CallParams with userData set to the caller's userId so the callee
+can display who is calling. Set timeout to 30 seconds for a reasonable ring duration.
+
+iOS (Swift)
+OutgoingCallManager.swift
+import UIKit
+import AtomicXCore
+import Combine
+
+func startVoIPCall(from callerID: String, to recipientID: String) {
+    let params = TUICallParams()
+    params.timeout  = 30
+    params.userData = callerID     // callee sees this in onCallReceived
+
+    CallStore.shared.calls(
+        participantIDs: [recipientID],
+        callMediaType:  .audio,
+        params:         params
+    ) { result in
+        switch result {
+        case .success:
+            // Show outgoing call screen
+            break
+        case .failure(let err):
+            print("Call failed: \(err)")
+        }
+    }
+}
+
+Android (Kotlin)
+import io.trtc.tuikit.atomicxcore.api.CompletionHandler
+import io.trtc.tuikit.atomicxcore.api.call.CallMediaType
+import io.trtc.tuikit.atomicxcore.api.call.CallParams
+import io.trtc.tuikit.atomicxcore.api.call.CallStore
+
+fun startVoIPCall(callerID: String, recipientID: String) {
+    val params = CallParams().apply {
+        timeout  = 30
+        userData = callerID    // callee sees this in onCallReceived
+    }
+
+    CallStore.shared.calls(
+        listOf(recipientID),
+        CallMediaType.Audio,
+        params,
+        object : CompletionHandler {
+            override fun onSuccess() {
+                // Show outgoing call screen
+            }
+            override fun onFailure(code: Int, desc: String) {
+                Log.e("Call", "Call failed: $code — $desc")
+            }
+        }
+    )
+}
+
+Common errors:
+  - Error 6017 "get tinyid by userid failed": The callee userId has never logged into
+    this TRTC application. Both caller and callee must have logged in at least once.
+
+
+7.  Incoming Call — callEventPublisher / callEventFlow
+Subscribe once AFTER TUICallEngine.init() completes (see Section 5). This single subscription handles all call lifecycle events.
+
+iOS (Swift)
+CallEventObserver.swift — subscribe after TUICallEngine.init() succeeds
+import UIKit
+import AtomicXCore
+import Combine
+
+class MainViewController: UIViewController {
+    private var cancellables = Set<AnyCancellable>()
+
+    func setupCallEventSubscription() {
+        CallStore.shared.callEventPublisher
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] event in
+                if case .onCallReceived(let callId, let mediaType, let userData) = event {
+                    // userData contains the caller's userId (set in CallParams)
+                    // Present incoming call screen
+                }
+            }
+            .store(in: &cancellables)
+    }
+}
+
+Android (Kotlin)
+import io.trtc.tuikit.atomicxcore.api.call.CallListener
+import io.trtc.tuikit.atomicxcore.api.call.CallMediaType
+import io.trtc.tuikit.atomicxcore.api.call.CallEndReason
+import io.trtc.tuikit.atomicxcore.api.call.CallStore
+
+private var callListener: CallListener? = null
+
+// Call this ONLY after TUICallEngine.init() has completed successfully
+fun setupCallListener() {
+    callListener = object : CallListener() {
+        override fun onCallReceived(callId: String, mediaType: CallMediaType, userData: String) {
+            super.onCallReceived(callId, mediaType, userData)
+            // userData contains the caller's userId (set in CallParams)
+            // Show incoming call screen on UI thread
+            runOnUiThread {
+                showIncomingCallScreen(callerName = userData.ifEmpty { "Unknown" })
+            }
+        }
+
+        override fun onCallStarted(callId: String, mediaType: CallMediaType) {
+            // IMPORTANT: On the CALLER side, this fires immediately when the call
+            // is initiated — NOT when the callee accepts. On the CALLEE side, it
+            // fires when the call is accepted.
+            //
+            // Recommended: only transition to the in-call screen from the callee's
+            // incoming-call screen. For the caller, stay on the outgoing/ringing screen.
+        }
+
+        override fun onCallEnded(callId: String, mediaType: CallMediaType,
+                                 reason: CallEndReason, userId: String) {
+            // Call terminated — dismiss call UI, clean up resources
+            runOnUiThread {
+                DeviceStore.shared().reset()
+                navigateToHome()
+            }
+        }
+    }
+    callListener?.let { CallStore.shared.addListener(it) }
+}
+
+
+8.  Accept · Reject · Hangup
+
+IMPORTANT (Android): All these methods take a CompletionHandler object, NOT a lambda.
+The guide previously showed lambda syntax — that is incorrect.
+
+iOS (Swift)
+// Accept
+CallStore.shared.accept { result in
+    // call is now active; .onCallStarted fires on both sides
+}
+
+// Reject
+CallStore.shared.reject { result in
+    // caller receives .onCallEnded with reason .rejected
+}
+
+// Hangup (active call or cancel outgoing)
+CallStore.shared.hangup { result in
+    // both sides receive .onCallEnd
+}
+
+// Invite additional participant mid-call
+CallStore.shared.invite(
+    participantIDs: ["newUserID"],
+    params: nil
+) { result in }
+
+// Join an ongoing call (e.g. AI agent joining)
+CallStore.shared.join(callID: callId) { result in }
+
+Android (Kotlin)
+import io.trtc.tuikit.atomicxcore.api.CompletionHandler
+import io.trtc.tuikit.atomicxcore.api.call.CallStore
+
+// Accept — transition to in-call screen on success
+CallStore.shared.accept(object : CompletionHandler {
+    override fun onSuccess() {
+        runOnUiThread { showInCallScreen() }
+    }
+    override fun onFailure(code: Int, desc: String) {
+        Log.e("Call", "Accept failed: $code $desc")
+    }
+})
+
+// Reject
+CallStore.shared.reject(object : CompletionHandler {
+    override fun onSuccess() { runOnUiThread { navigateToHome() } }
+    override fun onFailure(code: Int, desc: String) { runOnUiThread { navigateToHome() } }
+})
+
+// Hangup
+CallStore.shared.hangup(object : CompletionHandler {
+    override fun onSuccess() {
+        DeviceStore.shared().reset()
+        runOnUiThread { navigateToHome() }
+    }
+    override fun onFailure(code: Int, desc: String) {
+        DeviceStore.shared().reset()
+        runOnUiThread { navigateToHome() }
+    }
+})
+
+// Invite additional participant
+CallStore.shared.invite(
+    listOf("newUserID"),
+    null,
+    object : CompletionHandler {
+        override fun onSuccess() { }
+        override fun onFailure(code: Int, desc: String) { }
+    }
+)
+
+// Join ongoing call
+CallStore.shared.join("callId", object : CompletionHandler {
+    override fun onSuccess() { }
+    override fun onFailure(code: Int, desc: String) { }
+})
+
+
+9.  onCallStarted · onCallEnded
+
+When the callee answers, both parties receive the `onCallStarted` event.
+When the call terminates for any reason, `onCallEnded` fires.
+
+IMPORTANT BEHAVIOR NOTE (verified via testing):
+On the CALLER side, `onCallStarted` fires IMMEDIATELY when the call is placed —
+it does NOT wait for the callee to accept. This means:
+  - Callee: use onCallStarted (or accept.onSuccess) to transition to the in-call screen
+  - Caller: do NOT transition to the in-call screen in onCallStarted — stay on the
+    "Calling..." / outgoing screen. Transition only when you receive confirmation
+    that the callee accepted, or handle the end via onCallEnded.
+
+iOS (Swift)
+CallStore.shared.callEventPublisher
+   .receive(on: DispatchQueue.main)
+   .sink { [weak self] event in
+       if case .onCallStarted(let callId, let mediaType) = event {
+           // For callee: transition to in-call screen
+           // For caller: consider staying on "Calling..." screen
+       }
+       if case .onCallEnded(let callId, let mediaType, let reason, let userId) = event {
+           // Call ended — dismiss call screen and clean up resources
+       }
+   }
+   .store(in: &cancellables)
+
+Android (Kotlin)
+callListener = object : CallListener() {
+   override fun onCallStarted(callId: String, mediaType: CallMediaType) {
+       runOnUiThread {
+           // Only transition to in-call screen if we are the CALLEE (incoming screen)
+           // Do NOT transition if we are the CALLER (outgoing screen)
+           if (currentScreen == Screen.INCOMING) {
+               currentScreen = Screen.IN_CALL
+           }
+       }
+   }
+
+   override fun onCallEnded(callId: String, mediaType: CallMediaType,
+                            reason: CallEndReason, userId: String) {
+       runOnUiThread {
+           DeviceStore.shared().reset()
+           currentScreen = Screen.HOME
+       }
+   }
+}
+callListener?.let { CallStore.shared.addListener(it) }
+
+
+10.  In-Call Controls — DeviceStore
+
+iOS (Swift)
+ActiveCallVC.swift
+import Combine
+import TUICallKit_Swift
+
+// -- Mute / Unmute -----------------------------------------------
+DeviceStore.shared.closeLocalMicrophone()          // mute
+DeviceStore.shared.openLocalMicrophone { _ in }    // unmute
+
+// Observe microphone state reactively
+DeviceStore.shared.$state
+    .map(\.microphoneStatus)
+    .receive(on: DispatchQueue.main)
+    .sink { [weak self] status in
+        self?.muteBtn.isSelected = (status == .off)
+    }
+    .store(in: &cancellables)
+
+// -- Speaker / Earpiece ------------------------------------------
+DeviceStore.shared.setAudioRoute(.earpiece)
+DeviceStore.shared.setAudioRoute(.speaker)
+
+DeviceStore.shared.$state
+    .map(\.currentAudioRoute)
+    .receive(on: DispatchQueue.main)
+    .sink { route in
+        // .speaker / .earpiece
+    }
+    .store(in: &cancellables)
+
+// -- Volume ------------------------------------------------------
+DeviceStore.shared.setCaptureVolume(volume: 80)   // 0-100
+DeviceStore.shared.setOutputVolume(80)
+
+DeviceStore.shared.$state
+    .map(\.currentMicVolume)
+    .receive(on: DispatchQueue.main)
+    .sink { vol in /* 0-100 */ }
+    .store(in: &cancellables)
+
+// -- Network quality ---------------------------------------------
+DeviceStore.shared.$state
+    .map(\.networkInfo)
+    .receive(on: DispatchQueue.main)
+    .sink { info in
+        // info.quality: .excellent / .good / .poor / .bad / .veryBad / .down
+    }
+    .store(in: &cancellables)
+
+Android (Kotlin)
+ActiveCallActivity.kt
+import io.trtc.tuikit.atomicxcore.api.device.DeviceStore
+import io.trtc.tuikit.atomicxcore.api.device.AudioRoute
+
+// -- Mute / Unmute -----------------------------------------------
+DeviceStore.shared().closeLocalMicrophone()         // mute
+DeviceStore.shared().openLocalMicrophone(null)      // unmute
+
+// Observe microphone state (Kotlin StateFlow)
+lifecycleScope.launch {
+    DeviceStore.shared().deviceState.microphoneStatus.collect { status ->
+        muteBtn.isSelected = (status == DeviceStatus.OFF)
+    }
+}
+
+// -- Speaker / Earpiece ------------------------------------------
+DeviceStore.shared().setAudioRoute(AudioRoute.SPEAKERPHONE)  // hands-free
+DeviceStore.shared().setAudioRoute(AudioRoute.EARPIECE)      // private
+
+lifecycleScope.launch {
+    DeviceStore.shared().deviceState.currentAudioRoute.collect { route ->
+        speakerBtn.isSelected = (route == AudioRoute.SPEAKERPHONE)
+    }
+}
+
+// -- Volume ------------------------------------------------------
+DeviceStore.shared().setCaptureVolume(80)   // 0-100
+DeviceStore.shared().setOutputVolume(80)
+
+lifecycleScope.launch {
+    DeviceStore.shared().deviceState.currentMicVolume.collect { vol ->
+        // 0-100 — animate speaking indicator
+    }
+}
+
+// -- Network quality ---------------------------------------------
+lifecycleScope.launch {
+    DeviceStore.shared().deviceState.networkInfo.collect { info ->
+        // info.quality: NetworkQuality.EXCELLENT / GOOD / POOR / BAD / VERY_BAD / DOWN
+    }
+}
+
+// -- Reset devices on call end -----------------------------------
+DeviceStore.shared().reset()
+
+
+11.  Push Notifications
+
+11.1  iOS — VoIP Push Setup
+For SEA (non-China), use TUIVoIPExtension/CallKit.
+
+Step	Action
+Step 1	Apple Developer Center → Identifiers → App ID → enable Push Notifications
+Step 2	Generate APNs SSL certificates (dev + prod) → export as .p12 with password
+Step 3	Tencent RTC Console → app → Push → iOS Native Offline Push Settings → upload .p12 files → record Certificate IDs
+Step 4	Xcode → Target → Capabilities → add Push Notifications + Background Modes (Audio, AirPlay, PiP)
+Step 5	Wire Certificate ID in AppDelegate (see code below)
+
+AppDelegate.swift
+import TUIVoIPExtension
+
+func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+    TUIVoIPExtension.setCertificateID(1234)  // Replace with your actual ID
+    return true
+}
+
+11.2  Android — PushSDK Multi-vendor Setup
+Register your app with each manufacturer's push platform and enter the credentials in the Tencent RTC Console under Push → Android. See: https://trtc.io/zh/document/50999?product=call&menulabel=uikit&platform=android
+
+
+12.  Call History
+
+iOS (Swift)
+// Query paginated recent calls
+CallStore.shared.queryRecentCalls(
+    cursor: nil,    // nil = first page; pass returned cursor for next page
+    count:  20
+) { result in
+    switch result {
+    case .success(let (records, nextCursor)):
+        updateCallLog(records: records)
+        self.nextCursor = nextCursor
+    case .failure(let err): print(err)
+    }
+}
+
+// Delete specific records
+CallStore.shared.deleteRecentCalls(
+    callIDList: [callId],
+    completion: { _ in }
+)
+
+Android (Kotlin)
+CallStore.shared.queryRecentCalls(
+    null,   // cursor: null = first page
+    20      // count
+) { code, message, records, nextCursor ->
+    if (code == 0) updateCallLog(records)
+}
+
+CallStore.shared.deleteRecentCalls(
+    listOf(callId)
+) { code, message -> }
+
+
+13.  AI Features
+
+13.1  AI Noise Cancellation
+Call once when call begins.
+
+iOS (Swift)
+TRTCCloud.sharedInstance().callExperimentalAPI(
+    "{\"api\":\"enableAIDenoise\",\"params\":{\"enable\":true}}"
+)
+TRTCCloud.sharedInstance().callExperimentalAPI(
+    "{\"api\":\"setPrivateConfig\",\"params\":{\"configs\":[{\"key\":\"Liteav.Audio.common.ans.version\",\"value\":\"4\",\"default\":\"2\"}]}}"
+)
+
+Android (Kotlin)
+val trtcCloud = TRTCCloud.sharedInstance(context)
+trtcCloud.callExperimentalAPI(
+    """{"api":"enableAIDenoise","params":{"enable":true}}"""
+)
+trtcCloud.callExperimentalAPI(
+    """{"api":"setPrivateConfig","params":{"configs":[{"key":"Liteav.Audio.common.ans.version","value":"4","default":"2"}]}}"""
+)
+
+13.2  AI Transcription (STT) & Translation
+
+iOS (Swift)
+import AtomicXCore
+import Combine
+
+class TranscriberManager {
+    private var cancellables = Set<AnyCancellable>()
+
+    func startTranscriber() {
+        let config = TranscriberConfig(
+            sourceLanguage: .chineseEnglish,
+            translationLanguages: [.english, .japanese, .korean]
+        )
+        AITranscriberStore.shared.startRealtimeTranscriber(config: config) { result in
+            switch result {
+            case .success: print("Transcriber started")
+            case .failure(let err): print("Start failed: \(err.message)")
+            }
+        }
+    }
+
+    func observeTranscriptions() {
+        AITranscriberStore.shared.state
+            .subscribe(StatePublisherSelector(keyPath: \.realtimeMessageList))
+            .sink { messages in
+                for msg in messages {
+                    print("[\(msg.speakerUserName)] \(msg.sourceText)")
+                    for (lang, text) in msg.translationTexts {
+                        print("  -> \(lang.rawValue): \(text)")
+                    }
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    func stopTranscriber() {
+        AITranscriberStore.shared.stopRealtimeTranscriber(completion: nil)
+    }
+}
+
+Android (Kotlin)
+class TranscriberManager {
+    fun startTranscriber() {
+        val config = TranscriberConfig(
+            sourceLanguage = SourceLanguage.chineseEnglish,
+            translationLanguages = listOf(
+                TranslationLanguage.english,
+                TranslationLanguage.japanese,
+                TranslationLanguage.korean
+            )
+        )
+        AITranscriberStore.shared.startRealtimeTranscriber(config, object : CompletionHandler {
+            override fun onSuccess() { Log.d("Transcriber", "Started") }
+            override fun onFailure(code: Int, desc: String) { Log.e("Transcriber", "Failed: $code $desc") }
+        })
+    }
+
+    fun observeTranscriptions(scope: CoroutineScope) {
+        scope.launch {
+            AITranscriberStore.shared.state.realtimeMessageList.collect { messages ->
+                for (msg in messages) {
+                    Log.d("Transcriber", "[${msg.speakerUserName}] ${msg.sourceText}")
+                }
+            }
+        }
+    }
+
+    fun stopTranscriber() {
+        AITranscriberStore.shared.stopRealtimeTranscriber(null)
+    }
+}
+
+
+14.  Logout
+
+iOS (Swift)
+LoginStore.shared.logout { _ in
+    DeviceStore.shared.reset()
+}
+
+Android (Kotlin)
+LoginStore.shared.logout(object : CompletionHandler {
+    override fun onSuccess() {
+        DeviceStore.shared().reset()
+    }
+    override fun onFailure(code: Int, desc: String) {
+        Log.e("Logout", "Failed: $code — $desc")
+    }
+})
+
+
+15.  Microphone Permission Best Practices
+
+IMPORTANT: Request microphone permission (RECORD_AUDIO on Android, microphone on iOS)
+immediately after login succeeds — do NOT wait until the user tries to make or accept a call.
+
+Why: If a call arrives and the user taps Accept, the SDK internally opens the microphone.
+On Android, this triggers the system RECORD_AUDIO permission dialog which covers the call UI.
+The call may time out while the permission dialog is blocking. Requesting permission early
+avoids this problem entirely.
+
+Android:
+  - Request android.permission.RECORD_AUDIO using ActivityResultContracts.RequestPermission()
+  - Do this right after TUICallEngine.init() succeeds, before any calls happen
+
+iOS:
+  - Call AVAudioSession.sharedInstance().requestRecordPermission { granted in }
+  - Do this after TUICallEngine init succeeds
+
+
+Appendix A — API Quick Reference
+
+LoginStore
+Function / Property                              Purpose
+login(sdkAppID:userID:userSig:completion:)       Authenticate user. Call after your own auth succeeds.
+logout(completion:)                              Logout and release resources.
+setSelfInfo(userProfile:completion:)             Set display name and avatar shown to callee.
+state.loginStatus                                Observable: .unlogin / .logined
+addLoginListener / removeLoginListener           Android: listen for onKickedOffline, onLoginExpired
+
+CallStore
+Function / Property                              Purpose
+calls(participantIds:callMediaType:params:completion:)   Initiate 1-to-1 or group call.
+accept(completion:)                              Answer incoming call.
+reject(completion:)                              Decline incoming call.
+hangup(completion:)                              Hangup active call or cancel outgoing.
+join(callId:completion:)                         Join an ongoing call by callID.
+invite(participantIds:params:completion:)         Invite participant into active call mid-session.
+queryRecentCalls(cursor:count:completion:)        Paginated call history.
+deleteRecentCalls(callIdList:completion:)         Delete call records.
+callEventPublisher / callEventFlow               Subscribe to all call lifecycle events.
+state                                            Reactive call state snapshot.
+
+CallParams
+Property                Purpose
+roomId: String          Room identifier (optional)
+timeout: Int            Seconds before no-answer (default 30)
+userData: String        Custom data sent to callee — use for caller ID
+chatGroupId: String     Group chat ID (optional)
+isEphemeralCall: Bool   Whether the call is ephemeral (optional)
+
+DeviceStore
+Function / Property                   Purpose
+openLocalMicrophone(completion:)      Enable microphone.
+closeLocalMicrophone()                Mute.
+setCaptureVolume(volume:)             Set capture volume 0-100.
+setOutputVolume(_:)                   Set playout volume 0-100.
+setAudioRoute(audioRoute:)            Switch SPEAKERPHONE / EARPIECE.
+openLocalCamera(isFront:completion:)  Enable camera (front or rear).
+closeLocalCamera()                    Disable camera.
+switchCamera(isFront:)                Switch between front/rear camera.
+reset()                               Reset all device state — call on logout/call end.
+state.microphoneStatus                Observable: .off / .on
+state.currentAudioRoute               Observable: speaker / earpiece / headphones
+state.currentMicVolume                Observable: 0-100 real-time mic level
+state.networkInfo                     Observable: quality, upLoss%, downLoss%, delay ms
+
+
+Appendix B — Testing Checklist
+
+1. Get credentials from console.trtc.io → Application Info → SDKAppID + SDKSecretKey
+2. Set credentials in your app's constants file
+3. Run on TWO devices (emulator + physical, two emulators, or two physical devices)
+4. Login as different users on each device (e.g., "alice" and "bob")
+5. Grant microphone permission when prompted (should appear right after login)
+6. From device A, enter device B's userId and tap "Audio Call"
+7. Device B should show incoming call screen — tap Accept
+8. Verify: both devices show in-call screen with mute/speaker/end controls
+9. Test mute, speaker toggle, and hangup from either side
+10. Verify: hanging up on one device returns BOTH devices to home screen
+
+Common issues:
+  - Error 6017: Callee has never logged in. Both users must login at least once.
+  - No incoming call on callee: Check that TUICallEngine.init() completed before CallListener was registered.
+  - Accept doesn't update UI: Ensure RECORD_AUDIO permission was granted before accepting.
+  - Hangup doesn't propagate: Ensure onCallEnded listener is registered and transitions to home screen.
+
+
+AtomicXCore VoIP Integration Guide  |  iOS & Android  |  March 2026 (Revised)
